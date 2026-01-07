@@ -1,0 +1,1354 @@
+# ============================================================================
+# Cognitive Memory Game - Object Location Memory Task (Module 1)
+# ============================================================================
+# Project: Cognitive Engagement Game for Alzheimer's & Dementia
+# Purpose: Interactive memory game focusing on object-location recall
+#          Designed as a cognitive engagement tool with advanced adaptive difficulty
+# 
+# Game Mechanics:
+#   1. Study Phase: Player views objects placed in a 3x3 grid
+#   2. Quiz Phase: Player recalls where each object was located
+#   3. Adaptive Difficulty: Automatically adjusts based on THREE factors:
+#      - Accuracy (primary): Score performance
+#      - Response Time (secondary): Speed of answers
+#      - Frequency of Play (tertiary): Session frequency
+#
+# Design Principles:
+#   - Accessibility: Large buttons, high contrast, minimal text
+#   - Low Pressure: Encouraging feedback, no penalties
+#   - Adaptive: Difficulty adjusts smoothly based on multiple factors
+#   - Visual Engagement: Calm color palette, styled buttons
+#   - Distractors: Visually similar objects to test recognition (per RFC Module 1)
+#
+# Technical Notes:
+#   - Built with Godot 4 and GDScript
+#   - Uses Node2D as base, CanvasLayer for UI
+#   - State machine pattern: intro -> study -> quiz -> done
+#   - Dynamic UI generation for grid buttons with visual styling
+#   - Response time tracking for adaptive difficulty
+#   - Session frequency tracking for engagement-based adaptation
+# ============================================================================
+
+extends Node2D
+
+# UI Element References - Using @onready for automatic initialization
+# NOTE: NextButton should be positioned below the Grid in the scene hierarchy for proper layout
+@onready var canvas_layer = $CanvasLayer
+@onready var ui_container = $CanvasLayer/UI
+@onready var vbox = $CanvasLayer/UI/MarginContainer/VBoxContainer
+@onready var instruction_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/InstructionLabel
+@onready var feedback_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/FeedbackLabel
+@onready var next_button: Button = $CanvasLayer/UI/MarginContainer/NextButton
+@onready var grid: GridContainer = $CanvasLayer/UI/MarginContainer/VBoxContainer/CenterContainer/Grid
+@onready var center_container: CenterContainer = $CanvasLayer/UI/MarginContainer/VBoxContainer/CenterContainer
+
+# Pause, Reset, and Quit buttons (created dynamically)
+var pause_button: Button = null
+var reset_button: Button = null
+var quit_button: Button = null
+var is_paused := false
+var pause_overlay: Panel = null  # Pause screen overlay
+# End of session buttons (created dynamically)
+var return_to_menu_button: Button = null
+var continue_button: Button = null
+
+# Game Configuration Constants
+const GRID_SIZE := 9  # 3x3 grid for object placement
+const COLS := 3        # Grid columns (used for layout)
+
+# Game State Variables
+var phase := "intro"  # State machine: "intro", "study", "quiz", "done"
+var objects := []     # Current round's objects (dynamically selected)
+var positions := {}   # Dictionary mapping object_name -> cell_index
+var quiz_index := 0   # Current question index in quiz phase
+var score := 0        # Correct answers in current round
+var round_number := 0 # Total rounds completed (for tracking)
+var pulse_timer := 0.0  # Timer for pulsing animation
+
+# Response Time Tracking (for adaptive difficulty)
+var question_start_time := 0.0
+var response_times := []  # Store response times for current round
+
+# Frequency of Play Tracking (for adaptive difficulty)
+var sessions_today := 0
+var last_session_date := ""  # Store date as string (YYYY-MM-DD format)
+var total_sessions := 0
+
+# --- Adaptive difficulty state (no UI levels shown) ---
+var difficulty := 0.0  # floats make it smoother; clamp 0..1
+var last_accuracy := 0.0
+var last_avg_time := 0.0  # Average response time in seconds
+
+# Research-Aligned Enhancement Variables
+# Delayed Recall: Store object-location pairs from previous rounds (episodic memory research)
+# Research foundation: Longer delays (≥3 days) are more sensitive than immediate recall
+var previous_round_objects := {}  # Dictionary: object_name -> cell_index from previous rounds
+var accuracy_history := []  # Track accuracy for fatigue detection (low-pressure daily engagement research)
+var caregiver_assist_bias := 0.0  # Internal bias for difficulty adjustment (-0.2 to +0.2, user-centered design)
+var round1_objects := {}  # Store Round 1 object-location pairs specifically for delayed recall
+var current_round_has_delayed_recall := false  # Track if current round includes delayed recall question
+var delayed_recall_objects := []  # Track which objects from Round 1 will be tested in Round 3 delayed recall
+var round3_delayed_recall_index := -1  # Track which question in Round 3 is the delayed recall (Part A)
+
+# Object pool organized by similarity groups for distractors (per RFC Module 1)
+# Objects in same group are visually/conceptually similar to create recognition challenges
+var objects_pool := [
+	"Apple", "Banana", "Bread", "Egg", "Milk",
+	"Cup", "Spoon", "Plate", "Bowl", "Glass",
+	"Key", "Book", "Hat", "Shoe", "Sock",
+	"Phone", "Ring", "Pen", "Watch", "Bag"
+]
+
+# Similarity groups for distractor selection (objects that might be confused)
+var object_groups := {
+	"fruit": ["Apple", "Banana"],
+	"food": ["Bread", "Egg", "Milk"],
+	"containers": ["Cup", "Bowl", "Glass"],
+	"utensils": ["Spoon", "Plate"],
+	"clothing": ["Hat", "Shoe", "Sock"],
+	"small_items": ["Key", "Ring", "Pen"],
+	"personal": ["Phone", "Watch", "Bag"],
+	"reading": ["Book", "Pen"]
+}
+
+# how many objects per round depends on difficulty
+var min_objects := 3
+var max_objects := 7  # keep under GRID_SIZE for now
+
+# Adaptive Difficulty System
+# Difficulty ranges from 0.0 (easiest) to 1.0 (hardest)
+# Controls number of objects shown: min_objects (easy) to max_objects (hard)
+var study_seconds := 3.0  # Reserved for future timer feature
+
+# ============================================================================
+# INITIALIZATION
+# ============================================================================
+
+func _process(delta: float):
+	"""Update pulsing animation for intro screen"""
+	if phase == "intro" and instruction_label:
+		pulse_timer += delta
+		# Slow pulse: scale from 0.95 to 1.05 over 2 seconds
+		var scale := 0.95 + (sin(pulse_timer * PI) * 0.05)  # Slow pulse (PI rad/sec ≈ 1.57 cycles/sec)
+		instruction_label.add_theme_font_size_override("font_size", 96 * scale)  # Much bigger pulsing text
+
+func _show_intro():
+	"""Display the game introduction screen"""
+	phase = "intro"
+	instruction_label.text = "Memory Game"
+	feedback_label.text = ""
+	feedback_label.visible = false
+	instruction_label.visible = true
+	
+	# Style the intro text: bigger, positioned above button
+	if instruction_label:
+		instruction_label.add_theme_font_size_override("font_size", 120)  # Much bigger text
+		instruction_label.add_theme_color_override("font_color", Color(0.15, 0.15, 0.2))  # Dark text
+		instruction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		instruction_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		# Position text above button with proper spacing
+		instruction_label.custom_minimum_size = Vector2(0, 250)  # Proper spacing above button
+	
+	pulse_timer = 0.0  # Reset pulse timer
+
+	if next_button:
+		next_button.visible = true
+		next_button.text = "Start Quiz"
+
+	if grid:
+		grid.visible = false
+
+
+func _ready():
+	"""Initialize the game: build UI, connect signals, show intro screen"""
+	# Setup pastel background
+	_setup_pastel_background()
+	
+	# Build the dynamic grid of buttons
+	_build_grid_buttons()
+	
+	# Create pause and quit buttons (top right, small squares)
+	_create_top_buttons()
+	
+	# Create pause overlay (hidden initially)
+	_create_pause_overlay()
+	
+	# Move NextButton below the grid (reparent to VBoxContainer after CenterContainer)
+	if next_button and vbox:
+		var current_parent = next_button.get_parent()
+		if current_parent != vbox:
+			# Remove from current parent
+			current_parent.remove_child(next_button)
+			# Add to VBoxContainer
+			vbox.add_child(next_button)
+			# Move to be after CenterContainer (which contains the grid)
+			var center_container = vbox.get_node_or_null("CenterContainer")
+			if center_container:
+				var center_index = center_container.get_index()
+				vbox.move_child(next_button, center_index + 1)
+	
+	# Style the next button (smaller, not full width, pastel)
+	_style_next_button()
+	
+	# Load saved progress
+	_load_progress()
+	
+	# Initialize frequency tracking
+	_update_session_tracking()
+	
+	# Setup instruction label styling (bigger, centered text, darker for visibility)
+	if instruction_label:
+		instruction_label.add_theme_font_size_override("font_size", 36)  # Larger text
+		instruction_label.add_theme_color_override("font_color", Color(0.15, 0.15, 0.2))  # Much darker text for better visibility
+		instruction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		instruction_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		# Add more spacing from top by setting custom minimum size (adds space)
+		instruction_label.custom_minimum_size = Vector2(0, 120)  # Extra vertical space to move down from edge
+	
+	# Add spacing to VBoxContainer to push everything down
+	if vbox:
+		vbox.add_theme_constant_override("separation", 20)  # Add spacing between elements
+	
+	# Setup feedback label styling (bigger, centered text, darker for visibility)
+	if feedback_label:
+		feedback_label.add_theme_font_size_override("font_size", 32)  # Larger text (will be overridden to 48 in _finish)
+		feedback_label.add_theme_color_override("font_color", Color(0.2, 0.2, 0.25))  # Much darker text for better visibility
+		feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		feedback_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		feedback_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		# Ensure label has proper width to prevent vertical stacking
+		feedback_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+	# Connect the Next button signal with error prevention
+	# Disconnect first to prevent duplicate connections during development
+	if next_button:
+		if next_button.pressed.is_connected(_on_next_pressed):
+			next_button.pressed.disconnect(_on_next_pressed)
+		next_button.pressed.connect(_on_next_pressed)
+	else:
+		push_error("NextButton not found — check scene tree path")
+
+	# Start with the introduction screen
+	_show_intro()
+
+
+
+
+# ============================================================================
+# ADAPTIVE DIFFICULTY SYSTEM
+# ============================================================================
+
+func _clamp01(x: float) -> float:
+	"""Utility function to clamp values between 0.0 and 1.0"""
+	return max(0.0, min(1.0, x))
+
+func _desired_object_count() -> int:
+	"""
+	Calculate how many objects to show based on current difficulty.
+	Uses linear interpolation: difficulty 0.0 = min_objects, 1.0 = max_objects
+	"""
+	var t := _clamp01(difficulty)
+	return int(round(lerp(float(min_objects), float(max_objects), t)))
+
+func _pick_objects_for_round():
+	"""
+	Select objects from the pool based on adaptive difficulty with research-aligned enhancements:
+	1. Semantic Similarity (perirhinal cortex research): Early rounds use distinct objects,
+	   higher difficulty uses objects from same semantic groups to test recognition errors.
+	2. Delayed Recall (episodic memory research): Later rounds occasionally reintroduce
+	   objects from previous rounds to test long-term retention.
+	"""
+	var n := _desired_object_count()
+	objects.clear()
+	current_round_has_delayed_recall = false
+	
+	# Research Enhancement 1: Semantic Similarity Sets
+	# Early rounds (low difficulty): Use clearly distinct objects from different semantic groups
+	# Higher difficulty: Select objects from same semantic groups to increase similarity-based confusion
+	var use_semantic_similarity := difficulty > 0.4  # Use semantic grouping at moderate+ difficulty
+	
+	if use_semantic_similarity and object_groups.size() > 0:
+		# Select objects from same semantic groups (perirhinal object recognition research)
+		# This tests semantic false alarms - confusing similar objects indicates early impairment
+		var selected_groups := []
+		var group_keys := object_groups.keys()
+		group_keys.shuffle()
+		
+		# Pick 1-2 semantic groups to draw objects from
+		var num_groups := 1 if n <= 4 else 2
+		selected_groups = group_keys.slice(0, min(num_groups, group_keys.size()))
+		
+		var available_objects := []
+		for group in selected_groups:
+			for obj in object_groups[group]:
+				if obj not in available_objects:
+					available_objects.append(obj)
+		
+		available_objects.shuffle()
+		objects = available_objects.slice(0, min(n, available_objects.size()))
+		
+		# Fill remaining slots with random objects if needed
+		if objects.size() < n:
+			var remaining := objects_pool.duplicate()
+			for obj in objects:
+				remaining.erase(obj)
+			remaining.shuffle()
+			var needed := n - objects.size()
+			objects.append_array(remaining.slice(0, needed))
+	else:
+		# Early rounds: Select distinct objects from different semantic groups (easier recognition)
+		var temp := objects_pool.duplicate()
+		temp.shuffle()
+		objects = temp.slice(0, n)
+	
+	# Research Enhancement 2: Delayed Recall (episodic memory research)
+	# Research foundation: Longer delays are more sensitive than immediate recall
+	# In later rounds (round 2+), occasionally reintroduce a previously seen object
+	if round_number >= 2 and previous_round_objects.size() > 0 and randf() < 0.3:  # 30% chance
+		var previous_objects := previous_round_objects.keys()
+		previous_objects.shuffle()
+		if previous_objects.size() > 0:
+			var delayed_obj: String = previous_objects[0]  # Explicit type annotation for type inference
+			# Replace one object with delayed recall object
+			if objects.size() > 0 and delayed_obj not in objects:
+				objects[0] = delayed_obj
+				current_round_has_delayed_recall = true
+
+func _update_session_tracking():
+	"""Track frequency of play for adaptive difficulty"""
+	var current_date := Time.get_date_string_from_system()
+	
+	if last_session_date != current_date:
+		# New day - reset daily counter
+		sessions_today = 1
+		last_session_date = current_date
+	else:
+		# Same day - increment counter
+		sessions_today += 1
+	
+	total_sessions += 1
+
+func _update_difficulty_from_round():
+	"""
+	Update adaptive difficulty based on THREE factors (per RFC):
+	1. Accuracy - primary driver
+	2. Response time - faster responses suggest easier difficulty
+	3. Frequency of play - more sessions = gradual increase
+	
+	Called after each round completes. Adjusts difficulty smoothly.
+	"""
+	var total: int = objects.size()
+	if total < 1:
+		total = 1  # Prevent division by zero
+
+	# Factor 1: Calculate accuracy as percentage
+	var acc: float = float(score) / float(total)
+	last_accuracy = acc
+
+	# Factor 2: Calculate average response time
+	var avg_time := 0.0
+	if response_times.size() > 0:
+		var total_time := 0.0
+		for time in response_times:
+			total_time += time
+		avg_time = total_time / float(response_times.size())
+		last_avg_time = avg_time
+	
+	# Normalize response time (0-10 seconds range, faster = higher value)
+	# Slower than 10s = easier, faster than 3s = harder
+	var time_factor := 0.0
+	if avg_time > 0.0:
+		var normalized_time: float = clamp(avg_time / 10.0, 0.0, 1.0)
+		time_factor = (1.0 - normalized_time) * 0.3  # Up to 0.3 influence
+
+	# Factor 3: Frequency of play (more sessions = slight difficulty increase)
+	# Multiple sessions per day suggests engagement, can handle slightly more challenge
+	var frequency_factor := 0.0
+	if sessions_today >= 3:
+		frequency_factor = 0.05  # Slight boost for frequent players
+	elif sessions_today >= 2:
+		frequency_factor = 0.02
+	
+	# Combined adaptive difficulty algorithm
+	# Accuracy is primary (60% weight), time is secondary (30% weight), frequency is tertiary (10% weight)
+	# Difficulty increases only at 60% or higher accuracy
+	# When difficulty increases, it increases by exactly one object (3→4→5→...→9)
+	# To go from 3 to 9 objects, we need 6 steps, so each step is ~0.167 of difficulty range
+	var accuracy_adjustment := 0.0
+	if acc >= 0.60:  # 60% or higher: increase difficulty by one object
+		accuracy_adjustment = 0.20  # Increase by enough to add one object (6 steps from 3-9 = ~0.167 per step, using 0.20 for safety)
+	elif acc <= 0.333:  # 1/3 or lower: keep difficulty the same (or decrease if much lower)
+		if acc < 0.25:  # Much lower than 1/3: decrease difficulty by one object
+			accuracy_adjustment = -0.20
+		else:
+			accuracy_adjustment = 0.0  # At 1/3: keep difficulty the same
+	else:  # Between 1/3 and 2/3: keep difficulty the same
+		accuracy_adjustment = 0.0  # Keep difficulty the same
+	
+	# Research Enhancement: Caregiver Assist Bias (user-centered design research)
+	# Research foundation: One-size-fits-all does not work; dementia severity varies widely
+	# Internal variable allows subtle difficulty adjustment without exposing to user
+	# Bias ranges from -0.2 (easier) to +0.2 (more challenging), defaults to 0.0
+	var clamped_bias: float = clamp(caregiver_assist_bias, -0.2, 0.2)
+	var bias_adjustment: float = clamped_bias
+	
+	# Apply all factors (including caregiver bias)
+	difficulty += accuracy_adjustment + time_factor + frequency_factor + bias_adjustment
+	
+	# Clamp difficulty to valid range
+	difficulty = _clamp01(difficulty)
+
+	# Optional: Adjust study time based on difficulty (reserved for future use)
+	study_seconds = lerp(4.0, 2.0, difficulty)
+	
+	# Clear response times for next round
+	response_times.clear()
+
+
+
+
+
+
+
+
+# ============================================================================
+# UI GENERATION
+# ============================================================================
+
+func _build_grid_buttons():
+	"""
+	Dynamically generate the 3x3 grid of buttons with visual styling.
+	Each button is created programmatically and connected to the cell press handler.
+	Large button size (160x160) ensures accessibility for all users.
+	Enhanced with colors for visual engagement (calm, accessible palette).
+	"""
+	# Clear any existing buttons (important for reinitialization)
+	for c in grid.get_children():
+		c.queue_free()
+
+	# Calm, accessible color palette - darker pastels for better visibility
+	var button_colors := [
+		Color(0.65, 0.72, 0.75),  # Darker muted blue
+		Color(0.70, 0.65, 0.70),  # Darker muted purple
+		Color(0.72, 0.70, 0.65),  # Darker muted beige
+		Color(0.68, 0.72, 0.68),  # Darker muted green
+		Color(0.75, 0.68, 0.68),  # Darker muted pink
+		Color(0.70, 0.70, 0.72),  # Darker muted gray
+		Color(0.73, 0.73, 0.65),  # Darker muted yellow
+		Color(0.68, 0.68, 0.73),  # Darker muted lavender
+		Color(0.72, 0.68, 0.72)   # Darker muted rose
+	]
+
+	# Create buttons for each grid cell
+	for i in range(GRID_SIZE):
+		var b := Button.new()
+		b.name = "Cell_%d" % i
+		
+		# Accessibility: Large buttons for easy tapping (slightly smaller)
+		b.custom_minimum_size = Vector2(140, 140)
+		b.add_theme_font_size_override("font_size", 22)
+		
+		# Visual styling: Apply calm colors for visual engagement
+		var style_box := StyleBoxFlat.new()
+		style_box.bg_color = button_colors[i % button_colors.size()]
+		style_box.border_color = Color(0.3, 0.3, 0.35)
+		style_box.border_width_left = 2
+		style_box.border_width_right = 2
+		style_box.border_width_top = 2
+		style_box.border_width_bottom = 2
+		style_box.corner_radius_top_left = 8
+		style_box.corner_radius_top_right = 8
+		style_box.corner_radius_bottom_left = 8
+		style_box.corner_radius_bottom_right = 8
+		
+		b.add_theme_stylebox_override("normal", style_box)
+		
+		# Hover/pressed states
+		var hover_style := style_box.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		b.add_theme_stylebox_override("hover", hover_style)
+		
+		var pressed_style := style_box.duplicate()
+		pressed_style.bg_color = pressed_style.bg_color.darkened(0.1)
+		b.add_theme_stylebox_override("pressed", pressed_style)
+		
+		b.text = ""  # Text set dynamically during study phase
+		
+		# Connect signal using lambda to capture cell index
+		b.pressed.connect(func(): _on_cell_pressed(i))
+		grid.add_child(b)
+
+
+
+# ============================================================================
+# GAME FLOW CONTROL
+# ============================================================================
+
+func _start_round_prep():
+	"""Show grid with objects and instructions, ready for Start Quiz"""
+	round_number += 1
+	_update_session_tracking()  # Track play frequency
+	_pick_objects_for_round()  # Select objects based on adaptive difficulty
+	_assign_positions()
+	
+	# Reset feedback label styling (restore horizontal layout)
+	feedback_label.visible = false
+	feedback_label.text = ""
+	feedback_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # Expand horizontally to prevent vertical stacking
+	feedback_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	feedback_label.add_theme_font_size_override("font_size", 32)
+	feedback_label.custom_minimum_size = Vector2(0, 0)
+	
+	# Reset instruction label to match first round styling (exact same as initial setup)
+	instruction_label.visible = true
+	instruction_label.text = "Remember where each object is placed"
+	instruction_label.add_theme_font_size_override("font_size", 36)  # Reset to normal size
+	instruction_label.custom_minimum_size = Vector2(0, 100)  # Same spacing as first round
+	instruction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	# Don't modify size flags - keep default to maintain exact same position
+	
+	# Reset VBoxContainer separation to normal (for study/quiz phase)
+	if vbox:
+		vbox.add_theme_constant_override("separation", 20)  # Normal spacing for study/quiz phase
+	
+	# Show grid with objects
+	grid.visible = true
+	_show_study_board()
+	
+	phase = "study"
+	quiz_index = 0
+	score = 0
+	response_times.clear()  # Reset response time tracking
+	next_button.visible = true
+	next_button.text = "Start Quiz"
+
+func _start_round():
+	"""Initialize a new round: called after Move On (shows grid directly)"""
+	_start_round_prep()
+
+func _assign_positions():
+	"""
+	Randomly assign objects to grid positions.
+	Uses shuffled array to ensure unique, random placement.
+	"""
+	positions.clear()
+	var available := []
+	for i in range(GRID_SIZE):
+		available.append(i)
+
+	available.shuffle()  # Randomize position order
+	for j in range(objects.size()):
+		positions[objects[j]] = available[j]
+
+func _show_study_board():
+	"""
+	Display objects on the grid for the study phase.
+	All buttons are disabled to prevent interaction during study.
+	Restores pastel colors for consistent visual design.
+	"""
+	# Restore pastel colors for study phase (ensures consistency)
+	_restore_pastel_colors()
+	
+	# Clear all buttons first
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.disabled = true  # Prevent clicking during study
+		b.text = ""
+
+	# Place objects on their assigned cells with dark, visible text
+	for obj in objects:
+		var idx = positions[obj]
+		var btn: Button = grid.get_child(idx)
+		btn.text = obj
+		btn.add_theme_color_override("font_color", Color(0.1, 0.1, 0.15))  # Very dark text for visibility
+		btn.add_theme_font_size_override("font_size", 24)  # Slightly larger text
+
+func _restore_pastel_colors():
+	"""
+	Restore grid button styles to pastel colors for study phase.
+	Ensures consistent color scheme throughout the game.
+	"""
+	# Calm, accessible color palette - darker pastels for better visibility
+	var button_colors := [
+		Color(0.65, 0.72, 0.75),  # Darker muted blue
+		Color(0.70, 0.65, 0.70),  # Darker muted purple
+		Color(0.72, 0.70, 0.65),  # Darker muted beige
+		Color(0.68, 0.72, 0.68),  # Darker muted green
+		Color(0.75, 0.68, 0.68),  # Darker muted pink
+		Color(0.70, 0.70, 0.72),  # Darker muted gray
+		Color(0.73, 0.73, 0.65),  # Darker muted yellow
+		Color(0.68, 0.68, 0.73),  # Darker muted lavender
+		Color(0.72, 0.68, 0.72)   # Darker muted rose
+	]
+	
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		
+		# Restore pastel colors
+		var style_box := StyleBoxFlat.new()
+		style_box.bg_color = button_colors[i % button_colors.size()]
+		style_box.border_color = Color(0.3, 0.3, 0.35)
+		style_box.border_width_left = 2
+		style_box.border_width_right = 2
+		style_box.border_width_top = 2
+		style_box.border_width_bottom = 2
+		style_box.corner_radius_top_left = 8
+		style_box.corner_radius_top_right = 8
+		style_box.corner_radius_bottom_left = 8
+		style_box.corner_radius_bottom_right = 8
+		b.add_theme_stylebox_override("normal", style_box)
+		
+		var hover_style := style_box.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		b.add_theme_stylebox_override("hover", hover_style)
+		
+		var pressed_style := style_box.duplicate()
+		pressed_style.bg_color = pressed_style.bg_color.darkened(0.1)
+		b.add_theme_stylebox_override("pressed", pressed_style)
+
+func _reset_grid_styles():
+	"""
+	Reset grid button styles to dark gray/black for quiz phase.
+	"""
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		
+		# Dark gray/black style for quiz phase (same as study board)
+		var quiz_style := StyleBoxFlat.new()
+		quiz_style.bg_color = Color(0.3, 0.3, 0.35)  # Dark gray
+		quiz_style.border_color = Color(0.4, 0.4, 0.45)
+		quiz_style.border_width_left = 2
+		quiz_style.border_width_right = 2
+		quiz_style.border_width_top = 2
+		quiz_style.border_width_bottom = 2
+		quiz_style.corner_radius_top_left = 8
+		quiz_style.corner_radius_top_right = 8
+		quiz_style.corner_radius_bottom_left = 8
+		quiz_style.corner_radius_bottom_right = 8
+		b.add_theme_stylebox_override("normal", quiz_style)
+		
+		var hover_style := quiz_style.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		b.add_theme_stylebox_override("hover", hover_style)
+		
+		var pressed_style := quiz_style.duplicate()
+		pressed_style.bg_color = pressed_style.bg_color.darkened(0.1)
+		b.add_theme_stylebox_override("pressed", pressed_style)
+		
+		# Reset text color to white for visibility on dark background
+		b.add_theme_color_override("font_color", Color.WHITE)
+
+func _hide_board():
+	"""
+	Clear the grid for quiz phase - objects are hidden, buttons become interactive.
+	Includes research enhancement: Recognition Error Handling - familiar-but-unused objects as distractors.
+	"""
+	_reset_grid_styles()  # Reset styles before quiz
+	
+	# Research Enhancement 3: Recognition Error Handling (semantic false alarms research)
+	# Occasionally include familiar-but-unused objects as distractor text in grid cells
+	# This tests recognition errors - confusing familiar objects that weren't in current round
+	var use_distractors := randf() < 0.4  # 40% chance to include distractors
+	var distractor_cells := []  # Track which cells have distractor objects
+	
+	if use_distractors:
+		# Find objects that are familiar (in pool) but not used in current round
+		var unused_objects := []
+		for pool_obj in objects_pool:
+			if pool_obj not in objects:
+				unused_objects.append(pool_obj)
+		
+		if unused_objects.size() > 0:
+			unused_objects.shuffle()
+			# Place 1-2 distractor objects in empty grid cells (not where actual objects are)
+			var num_distractors: int = min(2, unused_objects.size(), GRID_SIZE - objects.size())
+			var used_positions := positions.values()
+			
+			for i in range(num_distractors):
+				var distractor_obj: String = unused_objects[i]
+				# Find an empty cell (not used by actual objects)
+				for cell_idx in range(GRID_SIZE):
+					if cell_idx not in used_positions and cell_idx not in distractor_cells:
+						distractor_cells.append(cell_idx)
+						var b: Button = grid.get_child(cell_idx)
+						b.text = distractor_obj  # Show distractor object name
+						b.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7))  # Lighter gray to distinguish
+						break
+	
+	# Clear actual object positions (objects are hidden, only distractors may show)
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		if i not in distractor_cells:
+			b.text = ""  # Clear object names (except distractors)
+		b.disabled = false  # Enable clicking for quiz
+
+func _get_similar_distractors(target_obj: String) -> Array:
+	"""
+	Get visually/conceptually similar objects to use as distractors (per RFC Module 1).
+	Returns array of similar objects that could be confused with target.
+	"""
+	var distractors := []
+	
+	# Find which group the target object belongs to
+	for group_name in object_groups:
+		if target_obj in object_groups[group_name]:
+			# Add other objects from same group as distractors
+			for obj in object_groups[group_name]:
+				if obj != target_obj and obj not in distractors:
+					distractors.append(obj)
+	
+	# If no similar objects found, return empty (will use random objects)
+	return distractors
+
+func _start_quiz():
+	"""
+	Transition from study phase to quiz phase.
+	Hides objects, enables grid interaction, starts first question.
+	"""
+	phase = "quiz"
+	feedback_label.text = ""
+	next_button.visible = false  # Hide until answer is selected
+	_hide_board()
+	_ask_current_question()
+
+func _ask_current_question():
+	"""
+	Display the current quiz question asking player to locate an object.
+	Starts response time tracking for adaptive difficulty.
+	"""
+	var obj = objects[quiz_index]
+	instruction_label.text = "Where was the " + obj.to_lower() + "?"
+	
+	# Start tracking response time for this question
+	question_start_time = Time.get_ticks_msec() / 1000.0
+
+# ============================================================================
+# INPUT HANDLING
+# ============================================================================
+
+func _on_cell_pressed(cell_index: int):
+	"""
+	Handle player's grid cell selection during quiz phase.
+	Compares selection to correct answer, tracks response time, provides feedback.
+	Includes research-aligned enhancements: delayed recall handling and recognition error support.
+	"""
+	if is_paused:
+		return  # Ignore input when paused
+	if phase != "quiz":
+		return  # Only process input during quiz phase
+
+	var obj = objects[quiz_index]
+	
+	# Research Enhancement: Delayed Recall Handling (episodic memory research)
+	# If this is a delayed recall question, use the original location from previous round
+	var correct_index: int
+	if current_round_has_delayed_recall and obj in previous_round_objects:
+		correct_index = previous_round_objects[obj]  # Use location from previous round
+	else:
+		correct_index = positions[obj]  # Use current round location
+	
+	# Calculate and store response time for adaptive difficulty
+	var response_time := (Time.get_ticks_msec() / 1000.0) - question_start_time
+	response_times.append(response_time)
+
+	# Lock all buttons to prevent multiple selections
+	for i in range(GRID_SIZE):
+		grid.get_child(i).disabled = true
+
+	# Show correct answer location visually (gentle feedback)
+	# Highlight correct cell with visual indicator
+	var correct_btn: Button = grid.get_child(correct_index)
+	var style_box := correct_btn.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
+	if style_box:
+		style_box.border_color = Color(0.2, 0.7, 0.3)  # Green border for correct
+		style_box.border_width_left = 4
+		style_box.border_width_right = 4
+		style_box.border_width_top = 4
+		style_box.border_width_bottom = 4
+		correct_btn.add_theme_stylebox_override("normal", style_box)
+
+	# Research Enhancement: Recognition Error Handling (semantic false alarms research)
+	# Check if player selected location of a semantically similar object (same semantic group)
+	# Research: Perirhinal cortex research - semantic false alarms indicate recognition errors
+	var is_semantic_similar_selection := false
+	if cell_index != correct_index and round_number == 2:
+		# Round 2: Check if selected location contains an object from same semantic group as target
+		var target_obj: String = obj
+		var selected_obj_in_position := ""
+		
+		# Find which object (if any) was at the selected position in study phase
+		for obj_name in positions:
+			if positions[obj_name] == cell_index:
+				selected_obj_in_position = obj_name
+				break
+		
+		# Check if selected object is semantically similar (same semantic group)
+		if selected_obj_in_position != "" and selected_obj_in_position != target_obj:
+			# Find semantic groups for both objects
+			var target_group := ""
+			var selected_group := ""
+			for group_name in object_groups:
+				if target_obj in object_groups[group_name]:
+					target_group = group_name
+				if selected_obj_in_position in object_groups[group_name]:
+					selected_group = group_name
+			
+			# If both objects are in the same semantic group, it's a semantic similarity error
+			if target_group != "" and target_group == selected_group:
+				is_semantic_similar_selection = true
+	
+	# Check if player selected a distractor (familiar-but-unused object) - for other rounds
+	var selected_button: Button = grid.get_child(cell_index)
+	var selected_text: String = selected_button.text if selected_button.text else ""
+	var is_distractor_selection := false
+	if selected_text != "" and selected_text not in objects:
+		is_distractor_selection = true
+	
+	# Provide encouraging feedback based on correctness
+	# Research foundation: Low-pressure engagement, no penalties, gentle encouragement
+	if cell_index == correct_index:
+		score += 1
+		if current_round_has_delayed_recall:
+			feedback_label.text = "Well done! You remembered!"
+		else:
+			feedback_label.text = "Well done!"
+	elif is_semantic_similar_selection:
+		# Research Enhancement: Recognition Error Handling (semantic false alarms research)
+		# Selected location of semantically similar object - provide specific gentle feedback
+		# Research: Perirhinal cortex - semantic false alarms (confusing similar objects) are informative
+		feedback_label.text = "These were very similar—good try."
+	elif is_distractor_selection:
+		# Research Enhancement: Recognition Error Handling
+		# Selected a familiar-but-unused object (distractor) - provide neutral/encouraging feedback
+		# No penalties for recognition errors (semantic false alarms research)
+		feedback_label.text = "That object looks familiar. Good thinking!"
+	else:
+		# Gentle, encouraging feedback - no penalty tone
+		# Research Enhancement: Recognition Error Handling (semantic false alarms research)
+		# Even incorrect answers receive neutral/encouraging feedback (perirhinal object recognition research)
+		feedback_label.text = "That's all right. Take your time."
+	
+	# Show feedback label (normal horizontal text, at bottom)
+	feedback_label.visible = true
+	# Ensure label expands horizontally to display text properly (not vertically stacked)
+	feedback_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+	# Remove question from top, move button up
+	instruction_label.text = ""
+	
+	# Show Next button to continue (keep consistent position, move up)
+	next_button.visible = true
+	next_button.text = "Next"
+	# Ensure button stays in same position (don't let it expand or change size flags)
+	next_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	next_button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	# Reduce spacing before button to move it up so it's clearly visible
+	if vbox:
+		vbox.add_theme_constant_override("separation", 10)  # Reduced spacing to move button up
+
+func _on_next_pressed():
+	"""
+	Main state machine handler for the Next button.
+	Routes to appropriate function based on current game phase.
+	"""
+	if is_paused:
+		return  # Ignore input when paused (pause button handles unpause)
+	if phase == "intro":
+		# "Start Quiz" clicked from intro - show grid with objects
+		_start_round_prep()
+		return
+	
+	if phase == "study":
+		# "Start Quiz" clicked - study phase complete, start quiz
+		_start_quiz()
+		return
+
+	if phase == "quiz":
+		# Current question answered - advance to next or finish
+		quiz_index += 1
+		feedback_label.text = ""
+
+		# Check if all questions answered
+		if quiz_index >= objects.size():
+			_finish()
+			return
+
+		# Reset button styles for next question
+		_reset_grid_styles()
+
+		# Re-enable grid for next question and clear any distractor text
+		for i in range(GRID_SIZE):
+			var b: Button = grid.get_child(i)
+			b.disabled = false
+			# Clear any distractor text from previous question (if not an actual object location)
+			if b.text != "" and b.text not in objects:
+				b.text = ""
+				b.add_theme_color_override("font_color", Color.WHITE)  # Reset text color
+
+		next_button.visible = false
+		_ask_current_question()
+		return
+
+	if phase == "done":
+		# Round complete - start new round
+		_start_round()
+		return
+
+func _finish():
+	"""
+	Complete the current round: update difficulty, show score and encouraging results.
+	Includes research-aligned enhancements: delayed recall storage and fatigue-aware session ending.
+	"""
+	_update_difficulty_from_round()
+	
+	# Research Enhancement: Store objects for delayed recall (episodic memory research)
+	# Round 1: Save specifically to round1_objects for guaranteed Round 3 delayed recall
+	# Research: Episodic memory research - Round 1 baseline pairs are tested in Round 3
+	if round_number == 1:
+		for obj in objects:
+			if obj in positions:
+				round1_objects[obj] = positions[obj]
+	
+	# Also save to general previous_round_objects for broader tracking
+	for obj in objects:
+		if obj in positions:
+			previous_round_objects[obj] = positions[obj]
+	
+	# Research Enhancement: Fatigue-Aware Session Ending (low-pressure daily engagement research)
+	# Research foundation: Performance varies with context (fatigue, time of day, environment)
+	# Track accuracy history and end session early if significant drop indicates fatigue
+	var accuracy := float(score) / float(objects.size()) if objects.size() > 0 else 0.0
+	accuracy_history.append(accuracy)
+	
+	# If accuracy drops significantly (fatigue detection), end session early
+	# Compare current accuracy to average of previous rounds
+	var should_end_early := false
+	if accuracy_history.size() >= 2:
+		var previous_avg := 0.0
+		for i in range(accuracy_history.size() - 1):
+			previous_avg += accuracy_history[i]
+		previous_avg /= float(accuracy_history.size() - 1)
+		
+		# Significant drop (40% or more decrease) suggests fatigue
+		if accuracy < previous_avg - 0.4 and accuracy < 0.3:
+			should_end_early = true
+	
+	phase = "done"
+	
+	# Hide grid
+	grid.visible = false
+	
+	# Show score at top
+	var score_text := "Score: " + str(score) + " / " + str(objects.size())
+	
+	# Check if session should end (after 3 rounds OR fatigue detected)
+	if round_number >= 3 or should_end_early:
+		instruction_label.text = ""
+		instruction_label.visible = false
+		feedback_label.visible = true
+		feedback_label.text = score_text + "\n\nGreat Job Today!"
+		# Make feedback label big, centered, positioned higher up
+		feedback_label.add_theme_font_size_override("font_size", 52)  # Large text that fits on screen
+		feedback_label.add_theme_color_override("font_color", Color(0.15, 0.15, 0.2))  # Dark text
+		feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		feedback_label.vertical_alignment = VERTICAL_ALIGNMENT_TOP  # Top alignment to move it up
+		feedback_label.custom_minimum_size = Vector2(0, 0)  # Minimal spacing to position it higher
+		feedback_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER  # Don't expand vertically
+		feedback_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # Expand horizontally
+		# Hide the regular next button
+		next_button.visible = false
+		# Create Return to Menu and Continue buttons
+		_create_end_session_buttons()
+		# Increase spacing before buttons to move them lower
+		if vbox:
+			vbox.add_theme_constant_override("separation", 50)  # More spacing to move buttons lower
+		return
+	
+	# Show feedback in feedback_label (big and centered), instruction_label is empty
+	instruction_label.text = ""
+	instruction_label.visible = false
+	feedback_label.visible = true
+	feedback_label.text = score_text + "\n\nAmazing Job!"
+	# Make feedback label big, centered, positioned higher up
+	feedback_label.add_theme_font_size_override("font_size", 52)  # Large text that fits on screen
+	feedback_label.add_theme_color_override("font_color", Color(0.15, 0.15, 0.2))  # Dark text
+	feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	feedback_label.vertical_alignment = VERTICAL_ALIGNMENT_TOP  # Top alignment to move it up
+	feedback_label.custom_minimum_size = Vector2(0, 0)  # Minimal spacing to position it higher
+	feedback_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER  # Don't expand vertically
+	feedback_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # Expand horizontally
+	# Move next_button to be after feedback_label (below text)
+	if vbox and next_button.get_parent() == vbox:
+		var feedback_index = feedback_label.get_index()
+		var next_index = next_button.get_index()
+		if next_index < feedback_index:
+			vbox.move_child(next_button, feedback_index + 1)
+	# Reduce spacing before button to move it higher
+	if vbox:
+		vbox.add_theme_constant_override("separation", 5)  # Reduce spacing between elements
+	next_button.visible = true
+	next_button.text = "Move On"
+
+# ============================================================================
+# SAVE/LOAD SYSTEM
+# ============================================================================
+
+func _save_progress():
+	"""Save game progress to a config file (difficulty not saved - always starts at 3 objects)"""
+	var config = ConfigFile.new()
+	# Don't save difficulty - always start fresh with 3 objects (difficulty 0.0)
+	config.set_value("progress", "last_accuracy", last_accuracy)
+	config.set_value("progress", "last_avg_time", last_avg_time)
+	config.set_value("progress", "sessions_today", sessions_today)
+	config.set_value("progress", "last_session_date", last_session_date)
+	config.set_value("progress", "total_sessions", total_sessions)
+	config.set_value("progress", "round_number", round_number)
+	
+	var err = config.save("user://game_progress.cfg")
+	if err != OK:
+		push_error("Failed to save progress: " + str(err))
+	else:
+		print("Progress saved successfully")
+
+func _load_progress():
+	"""Load game progress from config file (difficulty always starts at 0.0 for 3 objects)"""
+	var config = ConfigFile.new()
+	var err = config.load("user://game_progress.cfg")
+	
+	# Always start with 3 objects (difficulty 0.0) - difficulty increases during session only
+	difficulty = 0.0
+	
+	if err != OK:
+		# No saved file exists, start fresh
+		print("No saved progress found, starting fresh with 3 objects")
+		return
+	
+	# Load saved values (except difficulty - always starts at 0.0)
+	last_accuracy = config.get_value("progress", "last_accuracy", 0.0)
+	last_avg_time = config.get_value("progress", "last_avg_time", 0.0)
+	sessions_today = config.get_value("progress", "sessions_today", 0)
+	last_session_date = config.get_value("progress", "last_session_date", "")
+	total_sessions = config.get_value("progress", "total_sessions", 0)
+	round_number = config.get_value("progress", "round_number", 0)
+	
+	print("Progress loaded - starting with 3 objects (difficulty resets each session)")
+
+# ============================================================================
+# UI STYLING AND BUTTONS
+# ============================================================================
+
+func _setup_pastel_background():
+	"""Setup sky blue background color for the UI"""
+	if ui_container:
+		var panel := Panel.new()
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(0.6, 0.8, 0.95)  # Sky blue background (darker than pastel)
+		panel.add_theme_stylebox_override("panel", style)
+		panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+		ui_container.add_child(panel)
+		ui_container.move_child(panel, 0)  # Move to back
+
+func _create_top_buttons():
+	"""Create small square pause and quit buttons in top right corner"""
+	if not canvas_layer:
+		return
+	
+	# Get viewport size for positioning
+	var viewport_size := get_viewport().get_visible_rect().size
+	
+	# Create quit button (rightmost)
+	quit_button = Button.new()
+	quit_button.text = "🏠"  # House emoji
+	quit_button.custom_minimum_size = Vector2(50, 50)
+	quit_button.position = Vector2(viewport_size.x - 110, 10)
+	
+	var quit_style := StyleBoxFlat.new()
+	quit_style.bg_color = Color(0.75, 0.5, 0.5)  # Darker muted pastel red
+	quit_style.border_color = Color(0.6, 0.35, 0.35)
+	quit_style.border_width_left = 2
+	quit_style.border_width_right = 2
+	quit_style.border_width_top = 2
+	quit_style.border_width_bottom = 2
+	quit_style.corner_radius_top_left = 8
+	quit_style.corner_radius_top_right = 8
+	quit_style.corner_radius_bottom_left = 8
+	quit_style.corner_radius_bottom_right = 8
+	quit_button.add_theme_stylebox_override("normal", quit_style)
+	
+	var quit_hover := quit_style.duplicate()
+	quit_hover.bg_color = quit_hover.bg_color.lightened(0.1)
+	quit_button.add_theme_stylebox_override("hover", quit_hover)
+	
+	quit_button.add_theme_font_size_override("font_size", 24)
+	quit_button.pressed.connect(_on_quit_pressed)
+	canvas_layer.add_child(quit_button)
+	
+	# Create pause button (leftmost)
+	pause_button = Button.new()
+	pause_button.text = "⏸"
+	pause_button.custom_minimum_size = Vector2(50, 50)
+	pause_button.position = Vector2(viewport_size.x - 230, 10)
+	
+	var pause_style := StyleBoxFlat.new()
+	pause_style.bg_color = Color(0.5, 0.65, 0.75)  # Darker muted pastel blue
+	pause_style.border_color = Color(0.35, 0.55, 0.65)
+	pause_style.border_width_left = 2
+	pause_style.border_width_right = 2
+	pause_style.border_width_top = 2
+	pause_style.border_width_bottom = 2
+	pause_style.corner_radius_top_left = 8
+	pause_style.corner_radius_top_right = 8
+	pause_style.corner_radius_bottom_left = 8
+	pause_style.corner_radius_bottom_right = 8
+	pause_button.add_theme_stylebox_override("normal", pause_style)
+	
+	var pause_hover := pause_style.duplicate()
+	pause_hover.bg_color = pause_hover.bg_color.lightened(0.1)
+	pause_button.add_theme_stylebox_override("hover", pause_hover)
+	
+	pause_button.add_theme_font_size_override("font_size", 20)
+	pause_button.pressed.connect(_on_pause_pressed)
+	canvas_layer.add_child(pause_button)
+	
+	# Create reset button (between pause and quit)
+	reset_button = Button.new()
+	reset_button.text = "↻"  # Looped arrow symbol
+	reset_button.custom_minimum_size = Vector2(50, 50)
+	reset_button.position = Vector2(viewport_size.x - 170, 10)
+	
+	var reset_style := StyleBoxFlat.new()
+	reset_style.bg_color = Color(0.75, 0.65, 0.5)  # Muted pastel orange
+	reset_style.border_color = Color(0.65, 0.55, 0.4)
+	reset_style.border_width_left = 2
+	reset_style.border_width_right = 2
+	reset_style.border_width_top = 2
+	reset_style.border_width_bottom = 2
+	reset_style.corner_radius_top_left = 8
+	reset_style.corner_radius_top_right = 8
+	reset_style.corner_radius_bottom_left = 8
+	reset_style.corner_radius_bottom_right = 8
+	reset_button.add_theme_stylebox_override("normal", reset_style)
+	
+	var reset_hover := reset_style.duplicate()
+	reset_hover.bg_color = reset_hover.bg_color.lightened(0.1)
+	reset_button.add_theme_stylebox_override("hover", reset_hover)
+	
+	reset_button.add_theme_font_size_override("font_size", 24)
+	reset_button.pressed.connect(_on_reset_pressed)
+	canvas_layer.add_child(reset_button)
+
+func _create_end_session_buttons():
+	"""Create Return to Menu and Continue buttons for end of session screen"""
+	# Remove existing buttons if they exist
+	if return_to_menu_button:
+		return_to_menu_button.queue_free()
+		return_to_menu_button = null
+	if continue_button:
+		continue_button.queue_free()
+		continue_button = null
+	
+	if not vbox:
+		return
+	
+	# Create HBoxContainer for the two buttons
+	var button_container := HBoxContainer.new()
+	button_container.name = "EndSessionButtons"
+	button_container.alignment = BoxContainer.ALIGNMENT_CENTER
+	button_container.add_theme_constant_override("separation", 20)  # Space between buttons
+	
+	# Create Return to Menu button
+	return_to_menu_button = Button.new()
+	return_to_menu_button.text = "Return to Main Menu"
+	return_to_menu_button.custom_minimum_size = Vector2(180, 50)
+	
+	var menu_style := StyleBoxFlat.new()
+	menu_style.bg_color = Color(0.75, 0.5, 0.5)  # Pastel red
+	menu_style.border_color = Color(0.6, 0.35, 0.35)
+	menu_style.border_width_left = 2
+	menu_style.border_width_right = 2
+	menu_style.border_width_top = 2
+	menu_style.border_width_bottom = 2
+	menu_style.corner_radius_top_left = 10
+	menu_style.corner_radius_top_right = 10
+	menu_style.corner_radius_bottom_left = 10
+	menu_style.corner_radius_bottom_right = 10
+	return_to_menu_button.add_theme_stylebox_override("normal", menu_style)
+	
+	var menu_hover := menu_style.duplicate()
+	menu_hover.bg_color = menu_hover.bg_color.lightened(0.1)
+	return_to_menu_button.add_theme_stylebox_override("hover", menu_hover)
+	
+	return_to_menu_button.add_theme_font_size_override("font_size", 18)
+	return_to_menu_button.pressed.connect(_on_return_to_menu_pressed)
+	button_container.add_child(return_to_menu_button)
+	
+	# Create Continue button
+	continue_button = Button.new()
+	continue_button.text = "Continue"
+	continue_button.custom_minimum_size = Vector2(150, 50)
+	
+	var continue_style := StyleBoxFlat.new()
+	continue_style.bg_color = Color(0.65, 0.55, 0.75)  # Pastel purple (same as next button)
+	continue_style.border_color = Color(0.55, 0.45, 0.65)
+	continue_style.border_width_left = 2
+	continue_style.border_width_right = 2
+	continue_style.border_width_top = 2
+	continue_style.border_width_bottom = 2
+	continue_style.corner_radius_top_left = 10
+	continue_style.corner_radius_top_right = 10
+	continue_style.corner_radius_bottom_left = 10
+	continue_style.corner_radius_bottom_right = 10
+	continue_button.add_theme_stylebox_override("normal", continue_style)
+	
+	var continue_hover := continue_style.duplicate()
+	continue_hover.bg_color = continue_hover.bg_color.lightened(0.1)
+	continue_button.add_theme_stylebox_override("hover", continue_hover)
+	
+	continue_button.add_theme_font_size_override("font_size", 18)
+	continue_button.pressed.connect(_on_continue_pressed)
+	button_container.add_child(continue_button)
+	
+	# Add button container to vbox after feedback_label
+	var feedback_index = feedback_label.get_index()
+	vbox.add_child(button_container)
+	vbox.move_child(button_container, feedback_index + 1)
+
+func _on_return_to_menu_pressed():
+	"""Handle Return to Main Menu button - save progress and return to menu"""
+	_save_progress()
+	get_tree().change_scene_to_file("res://menu.tscn")
+
+func _on_continue_pressed():
+	"""Handle Continue button - continue playing from current point"""
+	# Remove the end session buttons
+	if return_to_menu_button:
+		var button_container = return_to_menu_button.get_parent()
+		if button_container and button_container.name == "EndSessionButtons":
+			button_container.queue_free()
+		return_to_menu_button = null
+		continue_button = null
+	
+	# Reset round_number to 0 to start fresh rounds (they can play more rounds)
+	round_number = 0
+	# Reset research-aligned enhancement variables for new session
+	previous_round_objects.clear()
+	round1_objects.clear()  # Reset Round 1 objects for delayed recall
+	accuracy_history.clear()
+	current_round_has_delayed_recall = false
+	# Start a new round
+	_start_round()
+
+func _style_next_button():
+	"""Style the next button to be smaller and pastel colored (not full width)"""
+	if next_button:
+		next_button.custom_minimum_size = Vector2(150, 50)  # Smaller, not full width
+		next_button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(0.65, 0.55, 0.75)  # Darker muted pastel purple
+		style.border_color = Color(0.55, 0.45, 0.65)
+		style.border_width_left = 2
+		style.border_width_right = 2
+		style.border_width_top = 2
+		style.border_width_bottom = 2
+		style.corner_radius_top_left = 10
+		style.corner_radius_top_right = 10
+		style.corner_radius_bottom_left = 10
+		style.corner_radius_bottom_right = 10
+		next_button.add_theme_stylebox_override("normal", style)
+		
+		var hover_style := style.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		next_button.add_theme_stylebox_override("hover", hover_style)
+		
+		next_button.add_theme_font_size_override("font_size", 20)
+
+func _create_pause_overlay():
+	"""Create pause screen overlay"""
+	if pause_overlay:
+		return
+	
+	if not canvas_layer:
+		return
+	
+	# Create pause overlay panel (clickable to unpause)
+	pause_overlay = Panel.new()
+	var overlay_style := StyleBoxFlat.new()
+	overlay_style.bg_color = Color(0.9, 0.88, 0.86, 0.95)  # Semi-transparent muted background
+	pause_overlay.add_theme_stylebox_override("panel", overlay_style)
+	pause_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_overlay.visible = false
+	# Make pause overlay clickable to unpause
+	pause_overlay.mouse_filter = Control.MOUSE_FILTER_STOP  # Enable mouse input
+	pause_overlay.gui_input.connect(_on_pause_overlay_clicked)
+	canvas_layer.add_child(pause_overlay)
+	
+	# Create pause symbol label (⏸)
+	var pause_label := Label.new()
+	pause_label.text = "⏸"
+	pause_label.add_theme_font_size_override("font_size", 120)  # Very large pause symbol
+	pause_label.add_theme_color_override("font_color", Color(0.15, 0.15, 0.2))  # Much darker text for better visibility
+	pause_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	pause_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	pause_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_overlay.add_child(pause_label)
+
+func _on_pause_pressed():
+	"""Toggle pause state (shows pause screen overlay)"""
+	_toggle_pause()
+
+func _on_pause_overlay_clicked(event: InputEvent):
+	"""Handle click on pause overlay to unpause"""
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		_toggle_pause()
+
+func _toggle_pause():
+	"""Toggle pause state (shows/hides pause screen overlay)"""
+	is_paused = !is_paused
+	
+	# Create overlay if it doesn't exist
+	if not pause_overlay:
+		_create_pause_overlay()
+	
+	if is_paused:
+		pause_button.text = "▶"
+		if pause_overlay:
+			pause_overlay.visible = true
+	else:
+		pause_button.text = "⏸"
+		if pause_overlay:
+			pause_overlay.visible = false
+
+func _on_reset_pressed():
+	"""Handle reset button - reset progress and go back to first round"""
+	# Reset all progress
+	difficulty = 0.0
+	round_number = 0
+	score = 0
+	quiz_index = 0
+	last_accuracy = 0.0
+	last_avg_time = 0.0
+	sessions_today = 0
+	last_session_date = ""
+	# Reset research-aligned enhancement variables
+	previous_round_objects.clear()
+	round1_objects.clear()  # Reset Round 1 objects for delayed recall
+	accuracy_history.clear()
+	current_round_has_delayed_recall = false
+	total_sessions = 0
+	response_times.clear()
+	objects.clear()
+	positions.clear()
+	
+	# Save the reset state
+	_save_progress()
+	
+	# Go back to intro screen
+	_show_intro()
+
+func _on_quit_pressed():
+	"""Handle quit button - save progress and return to menu screen"""
+	_save_progress()
+	# Return to menu screen
+	get_tree().change_scene_to_file("res://menu.tscn")
+

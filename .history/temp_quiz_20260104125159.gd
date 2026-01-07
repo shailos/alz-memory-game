@@ -1,0 +1,329 @@
+# ============================================================================
+# Cognitive Memory Game - Object Location Memory Task
+# ============================================================================
+# Project: Cognitive Engagement Game for Alzheimer's & Dementia
+# Purpose: Interactive memory game focusing on object-location recall
+#          Designed as a cognitive engagement tool with adaptive difficulty
+# 
+# Game Mechanics:
+#   1. Study Phase: Player views objects placed in a 3x3 grid
+#   2. Quiz Phase: Player recalls where each object was located
+#   3. Adaptive Difficulty: Automatically adjusts based on performance
+#
+# Design Principles:
+#   - Accessibility: Large buttons, high contrast, minimal text
+#   - Low Pressure: Encouraging feedback, no penalties
+#   - Adaptive: Difficulty adjusts smoothly based on accuracy
+#
+# Technical Notes:
+#   - Built with Godot 4 and GDScript
+#   - Uses Node2D as base, CanvasLayer for UI
+#   - State machine pattern: intro -> study -> quiz -> done
+#   - Dynamic UI generation for grid buttons
+# ============================================================================
+
+extends Node2D
+
+# UI Element References - Using @onready for automatic initialization
+@onready var vbox = $CanvasLayer/UI/MarginContainer/VBoxContainer
+@onready var instruction_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/InstructionLabel
+@onready var feedback_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/FeedbackLabel
+@onready var next_button: Button = $CanvasLayer/UI/MarginContainer/NextButton
+@onready var grid: GridContainer = $CanvasLayer/UI/MarginContainer/VBoxContainer/CenterContainer/Grid
+
+# Game Configuration Constants
+const GRID_SIZE := 9  # 3x3 grid for object placement
+const COLS := 3        # Grid columns (used for layout)
+
+# Game State Variables
+var phase := "intro"  # State machine: "intro", "study", "quiz", "done"
+var objects := []     # Current round's objects (dynamically selected)
+var positions := {}   # Dictionary mapping object_name -> cell_index
+var quiz_index := 0   # Current question index in quiz phase
+var score := 0        # Correct answers in current round
+var round_number := 0 # Total rounds completed (for tracking)
+
+# --- Adaptive difficulty state (no UI levels shown) ---
+var difficulty := 0.0  # floats make it smoother; clamp 0..1
+var last_accuracy := 0.0
+var last_avg_time := 0.0  # optional later
+
+# pool of everyday objects (food, household items) - per RFC design principles
+var objects_pool := [
+	"Apple", "Banana", "Bread", "Egg", "Milk",
+	"Cup", "Spoon", "Plate", "Bowl", "Glass",
+	"Key", "Book", "Hat", "Shoe", "Sock",
+	"Phone", "Ring", "Pen", "Watch", "Bag"
+]
+
+# how many objects per round depends on difficulty
+var min_objects := 3
+var max_objects := 7  # keep under GRID_SIZE for now
+
+# Adaptive Difficulty System
+# Difficulty ranges from 0.0 (easiest) to 1.0 (hardest)
+# Controls number of objects shown: min_objects (easy) to max_objects (hard)
+var study_seconds := 3.0  # Reserved for future timer feature
+
+# ============================================================================
+# INITIALIZATION
+# ============================================================================
+
+func _show_intro():
+	"""Display the game introduction screen with clear instructions"""
+	phase = "intro"
+	instruction_label.text = "Memory Game\n\nRemember where each object is placed, then find them again!"
+	feedback_label.text = ""
+
+	if next_button:
+		next_button.visible = true
+		next_button.text = "Begin"
+
+	if grid:
+		grid.visible = false
+
+
+func _ready():
+	"""Initialize the game: build UI, connect signals, show intro screen"""
+	# Build the dynamic grid of buttons
+	_build_grid_buttons()
+
+	# Connect the Next button signal with error prevention
+	# Disconnect first to prevent duplicate connections during development
+	if next_button:
+		if next_button.pressed.is_connected(_on_next_pressed):
+			next_button.pressed.disconnect(_on_next_pressed)
+		next_button.pressed.connect(_on_next_pressed)
+	else:
+		push_error("NextButton not found — check scene tree path")
+
+	# Start with the introduction screen
+	_show_intro()
+
+
+
+
+# ============================================================================
+# ADAPTIVE DIFFICULTY SYSTEM
+# ============================================================================
+
+func _clamp01(x: float) -> float:
+	"""Utility function to clamp values between 0.0 and 1.0"""
+	return max(0.0, min(1.0, x))
+
+func _desired_object_count() -> int:
+	"""
+	Calculate how many objects to show based on current difficulty.
+	Uses linear interpolation: difficulty 0.0 = min_objects, 1.0 = max_objects
+	"""
+	var t := _clamp01(difficulty)
+	return int(round(lerp(float(min_objects), float(max_objects), t)))
+
+func _pick_objects_for_round():
+	"""
+	Randomly select objects from the pool based on adaptive difficulty.
+	Shuffles the pool and selects the first N objects where N = desired count.
+	"""
+	var n := _desired_object_count()
+	var temp := objects_pool.duplicate()
+	temp.shuffle()  # Randomize order
+	objects = temp.slice(0, n)  # Select first N objects
+
+func _update_difficulty_from_round():
+	"""
+	Update adaptive difficulty based on player performance.
+	Called after each round completes. Adjusts difficulty smoothly:
+	- High accuracy (≥80%): Increase difficulty
+	- Low accuracy (≤50%): Decrease difficulty  
+	- Medium accuracy: Small adjustment toward target (65%)
+	"""
+	var total: int = objects.size()
+	if total < 1:
+		total = 1  # Prevent division by zero
+
+	# Calculate accuracy as percentage
+	var acc: float = float(score) / float(total)
+	last_accuracy = acc
+
+	# Adaptive difficulty algorithm
+	# >80% accuracy: Make it harder (+0.12)
+	# <50% accuracy: Make it easier (-0.12)
+	# 50-80% accuracy: Small adjustment toward 65% target
+	if acc >= 0.8:
+		difficulty += 0.12
+	elif acc <= 0.5:
+		difficulty -= 0.12
+	else:
+		difficulty += (acc - 0.65) * 0.05
+
+	# Clamp difficulty to valid range
+	difficulty = _clamp01(difficulty)
+
+	# Optional: Adjust study time based on difficulty (reserved for future use)
+	study_seconds = lerp(4.0, 2.0, difficulty)
+
+
+
+
+
+
+
+
+# ============================================================================
+# UI GENERATION
+# ============================================================================
+
+func _build_grid_buttons():
+	"""
+	Dynamically generate the 3x3 grid of buttons.
+	Each button is created programmatically and connected to the cell press handler.
+	Large button size (160x160) ensures accessibility for all users.
+	"""
+	# Clear any existing buttons (important for reinitialization)
+	for c in grid.get_children():
+		c.queue_free()
+
+	# Create buttons for each grid cell
+	for i in range(GRID_SIZE):
+		var b := Button.new()
+		b.name = "Cell_%d" % i
+		
+		# Accessibility: Large buttons for easy tapping
+		b.custom_minimum_size = Vector2(160, 160)
+		b.add_theme_font_size_override("font_size", 22)
+		
+		b.text = ""  # Text set dynamically during study phase
+		
+		# Connect signal using lambda to capture cell index
+		b.pressed.connect(func(): _on_cell_pressed(i))
+		grid.add_child(b)
+
+
+
+func _start_round():
+	_pick_objects_for_round() # <-- ADD THIS LINE
+	grid.visible = true
+	phase = "study"
+	quiz_index = 0
+	score = 0
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Start Quiz"
+
+	_assign_positions()
+	instruction_label.text = "Remember where each object is placed"
+	_show_study_board()
+
+func _assign_positions():
+	positions.clear()
+	var available := []
+	for i in range(GRID_SIZE):
+		available.append(i)
+
+	available.shuffle()
+	for j in range(objects.size()):
+		positions[objects[j]] = available[j]
+
+func _show_study_board():
+	# Put object names onto their cells
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.disabled = true
+		b.text = ""
+
+	for obj in objects:
+		var idx = positions[obj]
+		var btn: Button = grid.get_child(idx)
+		btn.text = obj
+
+func _hide_board():
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.text = ""
+		b.disabled = false
+
+func _start_quiz():
+	phase = "quiz"
+	feedback_label.text = ""
+	next_button.visible = false
+	_hide_board()
+	_ask_current_question()
+
+func _ask_current_question():
+	var obj = objects[quiz_index]
+	instruction_label.text = "Where was the " + obj + "?"
+
+func _on_cell_pressed(cell_index: int):
+	if phase != "quiz":
+		return
+
+	var obj = objects[quiz_index]
+	var correct_index = positions[obj]
+
+	# lock input until next question
+	for i in range(GRID_SIZE):
+		grid.get_child(i).disabled = true
+
+	if cell_index == correct_index:
+		score += 1
+		feedback_label.text = "Well done!"
+	else:
+		# Gentle feedback per RFC - no penalty tone, just helpful information
+		feedback_label.text = "That's all right. Take your time."
+
+	next_button.visible = true
+	next_button.text = "Next"
+
+func _on_next_pressed():
+	print("NEXT PRESSED! phase =", phase)
+	if phase == "intro":
+		print("Going to start_round")
+		_start_round()
+		return
+
+	if phase == "study":
+		_start_quiz()
+		return
+
+	if phase == "quiz":
+		print("Advancing quiz index")
+		quiz_index += 1
+		feedback_label.text = ""
+
+		if quiz_index >= objects.size():
+			_finish()
+			return
+
+		# re-enable cells for next question
+		for i in range(GRID_SIZE):
+			grid.get_child(i).disabled = false
+
+		next_button.visible = false
+		_ask_current_question()
+		return
+
+	if phase == "done":
+		_start_round()
+		return
+
+
+func _finish():
+	_update_difficulty_from_round()
+	phase = "done"
+	# Gentle, encouraging feedback - no pressure on score per RFC
+	var accuracy := float(score) / float(objects.size()) if objects.size() > 0 else 0.0
+	if accuracy >= 0.8:
+		instruction_label.text = "Great job! You remembered well."
+	elif accuracy >= 0.5:
+		instruction_label.text = "Good work! Keep it up."
+	else:
+		instruction_label.text = "Nice effort! Every try helps."
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Play Again"
+
+
+
+func _on_next_button_pressed():
+	pass # Replace with function body.
+

@@ -1,0 +1,263 @@
+extends Node2D
+@onready var vbox = $CanvasLayer/UI/MarginContainer/VBoxContainer
+@onready var instruction_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/InstructionLabel
+@onready var feedback_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/FeedbackLabel
+@onready var next_button: Button = $CanvasLayer/UI/MarginContainer/NextButton
+@onready var grid: GridContainer = $CanvasLayer/UI/MarginContainer/VBoxContainer/CenterContainer/Grid
+
+
+const GRID_SIZE := 9
+const COLS := 3
+
+var phase := "intro" # "intro", "study", "quiz", "done"
+var objects := ["Apple", "Key", "Hat"]  # replace with real objects later
+var positions := {} # object_name -> cell_index
+var quiz_index := 0
+var score := 0
+
+# --- Adaptive difficulty state (no UI levels shown) ---
+var difficulty := 0.0  # floats make it smoother; clamp 0..1
+var last_accuracy := 0.0
+var last_avg_time := 0.0  # optional later
+
+# pool of everyday objects (food, household items) - per RFC design principles
+var objects_pool := [
+	"Apple", "Banana", "Bread", "Egg", "Milk",
+	"Cup", "Spoon", "Plate", "Bowl", "Glass",
+	"Key", "Book", "Hat", "Shoe", "Sock",
+	"Phone", "Ring", "Pen", "Watch", "Bag"
+]
+
+# how many objects per round depends on difficulty
+var min_objects := 3
+var max_objects := 7  # keep under GRID_SIZE for now
+
+# (optional later) study time control
+var study_seconds := 3.0
+
+
+
+func _show_intro():
+	phase = "intro"
+	instruction_label.text = "Remember where each object is placed"
+	feedback_label.text = ""
+
+	if next_button:
+		next_button.visible = true
+		next_button.text = "Begin"
+
+	if grid:
+		grid.visible = false
+
+
+func _ready():
+	print("MAIN READY running")
+	_build_grid_buttons()
+
+	if next_button:
+		# force a clean connection (prevents double-connect / wrong-connect issues)
+		if next_button.pressed.is_connected(_on_next_pressed):
+			next_button.pressed.disconnect(_on_next_pressed)
+		next_button.pressed.connect(_on_next_pressed)
+	else:
+		push_error("NextButton not found — check scene tree path")
+
+	_show_intro()
+
+
+
+
+func _clamp01(x: float) -> float:
+	return max(0.0, min(1.0, x))
+
+func _desired_object_count() -> int:
+	# difficulty 0.0 => min_objects, difficulty 1.0 => max_objects
+	var t := _clamp01(difficulty)
+	return int(round(lerp(float(min_objects), float(max_objects), t)))
+
+func _pick_objects_for_round():
+	# choose N objects from the pool based on difficulty
+	var n := _desired_object_count()
+	var temp := objects_pool.duplicate()
+	temp.shuffle()
+	objects = temp.slice(0, n)
+
+func _update_difficulty_from_round():
+	# called at the end of each round (in _finish)
+	# accuracy is the main driver; avg_time optional later
+
+	var total: int = objects.size()
+	if total < 1:
+		total = 1
+
+	var acc: float = float(score) / float(total)
+	last_accuracy = acc
+
+	# Simple, stable rule:
+	# >80% => harder, <50% => easier, else small nudge toward middle
+	if acc >= 0.8:
+		difficulty += 0.12
+	elif acc <= 0.5:
+		difficulty -= 0.12
+	else:
+		difficulty += (acc - 0.65) * 0.05
+
+	difficulty = _clamp01(difficulty)
+
+	# Optional: study_seconds could get shorter as difficulty increases
+	# (you can use this later if you add a timer)
+	study_seconds = lerp(4.0, 2.0, difficulty)
+
+
+
+
+
+
+
+
+func _build_grid_buttons():
+	# Clear existing children
+	for c in grid.get_children():
+		c.queue_free()
+
+	for i in range(GRID_SIZE):
+		var b := Button.new()
+		b.name = "Cell_%d" % i
+
+		b.custom_minimum_size = Vector2(160, 160)
+		b.add_theme_font_size_override("font_size", 22)
+		
+
+		b.text = ""
+		b.pressed.connect(func(): _on_cell_pressed(i))
+		grid.add_child(b)
+
+
+
+func _start_round():
+	_pick_objects_for_round() # <-- ADD THIS LINE
+	grid.visible = true
+	phase = "study"
+	quiz_index = 0
+	score = 0
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Start Quiz"
+
+	_assign_positions()
+	instruction_label.text = "Remember where each object is placed"
+	_show_study_board()
+
+func _assign_positions():
+	positions.clear()
+	var available := []
+	for i in range(GRID_SIZE):
+		available.append(i)
+
+	available.shuffle()
+	for j in range(objects.size()):
+		positions[objects[j]] = available[j]
+
+func _show_study_board():
+	# Put object names onto their cells
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.disabled = true
+		b.text = ""
+
+	for obj in objects:
+		var idx = positions[obj]
+		var btn: Button = grid.get_child(idx)
+		btn.text = obj
+
+func _hide_board():
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.text = ""
+		b.disabled = false
+
+func _start_quiz():
+	phase = "quiz"
+	feedback_label.text = ""
+	next_button.visible = false
+	_hide_board()
+	_ask_current_question()
+
+func _ask_current_question():
+	var obj = objects[quiz_index]
+	instruction_label.text = "Where was the " + obj + "?"
+
+func _on_cell_pressed(cell_index: int):
+	if phase != "quiz":
+		return
+
+	var obj = objects[quiz_index]
+	var correct_index = positions[obj]
+
+	# lock input until next question
+	for i in range(GRID_SIZE):
+		grid.get_child(i).disabled = true
+
+	if cell_index == correct_index:
+		score += 1
+		feedback_label.text = "Well done!"
+	else:
+		# Gentle feedback per RFC - no penalty tone, just helpful information
+		feedback_label.text = "That's all right. Take your time."
+
+	next_button.visible = true
+	next_button.text = "Next"
+
+func _on_next_pressed():
+	print("NEXT PRESSED! phase =", phase)
+	if phase == "intro":
+		print("Going to start_round")
+		_start_round()
+		return
+
+	if phase == "study":
+		_start_quiz()
+		return
+
+	if phase == "quiz":
+		print("Advancing quiz index")
+		quiz_index += 1
+		feedback_label.text = ""
+
+		if quiz_index >= objects.size():
+			_finish()
+			return
+
+		# re-enable cells for next question
+		for i in range(GRID_SIZE):
+			grid.get_child(i).disabled = false
+
+		next_button.visible = false
+		_ask_current_question()
+		return
+
+	if phase == "done":
+		_start_round()
+		return
+
+
+func _finish():
+	_update_difficulty_from_round()
+	phase = "done"
+	# Gentle, encouraging feedback - no pressure on score per RFC
+	var accuracy := float(score) / float(objects.size()) if objects.size() > 0 else 0.0
+	if accuracy >= 0.8:
+		instruction_label.text = "Great job! You remembered well."
+	elif accuracy >= 0.5:
+		instruction_label.text = "Good work! Keep it up."
+	else:
+		instruction_label.text = "Nice effort! Every try helps."
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Play Again"
+
+
+
+func _on_next_button_pressed():
+	pass # Replace with function body.
+

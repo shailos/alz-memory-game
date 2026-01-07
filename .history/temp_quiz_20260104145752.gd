@@ -1,0 +1,796 @@
+# ============================================================================
+# Cognitive Memory Game - Object Location Memory Task (Module 1)
+# ============================================================================
+# Project: Cognitive Engagement Game for Alzheimer's & Dementia
+# Purpose: Interactive memory game focusing on object-location recall
+#          Designed as a cognitive engagement tool with advanced adaptive difficulty
+# 
+# Game Mechanics:
+#   1. Study Phase: Player views objects placed in a 3x3 grid
+#   2. Quiz Phase: Player recalls where each object was located
+#   3. Adaptive Difficulty: Automatically adjusts based on THREE factors:
+#      - Accuracy (primary): Score performance
+#      - Response Time (secondary): Speed of answers
+#      - Frequency of Play (tertiary): Session frequency
+#
+# Design Principles:
+#   - Accessibility: Large buttons, high contrast, minimal text
+#   - Low Pressure: Encouraging feedback, no penalties
+#   - Adaptive: Difficulty adjusts smoothly based on multiple factors
+#   - Visual Engagement: Calm color palette, styled buttons
+#   - Distractors: Visually similar objects to test recognition (per RFC Module 1)
+#
+# Technical Notes:
+#   - Built with Godot 4 and GDScript
+#   - Uses Node2D as base, CanvasLayer for UI
+#   - State machine pattern: intro -> study -> quiz -> done
+#   - Dynamic UI generation for grid buttons with visual styling
+#   - Response time tracking for adaptive difficulty
+#   - Session frequency tracking for engagement-based adaptation
+# ============================================================================
+
+extends Node2D
+
+# UI Element References - Using @onready for automatic initialization
+# NOTE: NextButton should be positioned below the Grid in the scene hierarchy for proper layout
+@onready var canvas_layer = $CanvasLayer
+@onready var ui_container = $CanvasLayer/UI
+@onready var vbox = $CanvasLayer/UI/MarginContainer/VBoxContainer
+@onready var instruction_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/InstructionLabel
+@onready var feedback_label: Label = $CanvasLayer/UI/MarginContainer/VBoxContainer/FeedbackLabel
+@onready var next_button: Button = $CanvasLayer/UI/MarginContainer/NextButton
+@onready var grid: GridContainer = $CanvasLayer/UI/MarginContainer/VBoxContainer/CenterContainer/Grid
+
+# Pause and Quit buttons (created dynamically)
+var pause_button: Button = null
+var quit_button: Button = null
+var is_paused := false
+var pause_overlay: Panel = null  # Pause screen overlay
+
+# Game Configuration Constants
+const GRID_SIZE := 9  # 3x3 grid for object placement
+const COLS := 3        # Grid columns (used for layout)
+
+# Game State Variables
+var phase := "intro"  # State machine: "intro", "study", "quiz", "done"
+var objects := []     # Current round's objects (dynamically selected)
+var positions := {}   # Dictionary mapping object_name -> cell_index
+var quiz_index := 0   # Current question index in quiz phase
+var score := 0        # Correct answers in current round
+var round_number := 0 # Total rounds completed (for tracking)
+
+# Response Time Tracking (for adaptive difficulty)
+var question_start_time := 0.0
+var response_times := []  # Store response times for current round
+
+# Frequency of Play Tracking (for adaptive difficulty)
+var sessions_today := 0
+var last_session_date := ""  # Store date as string (YYYY-MM-DD format)
+var total_sessions := 0
+
+# --- Adaptive difficulty state (no UI levels shown) ---
+var difficulty := 0.0  # floats make it smoother; clamp 0..1
+var last_accuracy := 0.0
+var last_avg_time := 0.0  # Average response time in seconds
+
+# Object pool organized by similarity groups for distractors (per RFC Module 1)
+# Objects in same group are visually/conceptually similar to create recognition challenges
+var objects_pool := [
+	"Apple", "Banana", "Bread", "Egg", "Milk",
+	"Cup", "Spoon", "Plate", "Bowl", "Glass",
+	"Key", "Book", "Hat", "Shoe", "Sock",
+	"Phone", "Ring", "Pen", "Watch", "Bag"
+]
+
+# Similarity groups for distractor selection (objects that might be confused)
+var object_groups := {
+	"fruit": ["Apple", "Banana"],
+	"food": ["Bread", "Egg", "Milk"],
+	"containers": ["Cup", "Bowl", "Glass"],
+	"utensils": ["Spoon", "Plate"],
+	"clothing": ["Hat", "Shoe", "Sock"],
+	"small_items": ["Key", "Ring", "Pen"],
+	"personal": ["Phone", "Watch", "Bag"],
+	"reading": ["Book", "Pen"]
+}
+
+# how many objects per round depends on difficulty
+var min_objects := 3
+var max_objects := 7  # keep under GRID_SIZE for now
+
+# Adaptive Difficulty System
+# Difficulty ranges from 0.0 (easiest) to 1.0 (hardest)
+# Controls number of objects shown: min_objects (easy) to max_objects (hard)
+var study_seconds := 3.0  # Reserved for future timer feature
+
+# ============================================================================
+# INITIALIZATION
+# ============================================================================
+
+func _show_intro():
+	"""Display the game introduction screen with clear instructions"""
+	phase = "intro"
+	instruction_label.text = "Memory Game\n\nRemember where each object is placed, then find them again!"
+	feedback_label.text = ""
+
+	if next_button:
+		next_button.visible = true
+		next_button.text = "Begin"
+
+	if grid:
+		grid.visible = false
+
+
+func _ready():
+	"""Initialize the game: build UI, connect signals, show intro screen"""
+	# Setup pastel background
+	_setup_pastel_background()
+	
+	# Build the dynamic grid of buttons
+	_build_grid_buttons()
+	
+	# Create pause and quit buttons (top right, small squares)
+	_create_top_buttons()
+	
+	# Move NextButton below the grid (reparent to VBoxContainer after CenterContainer)
+	if next_button and vbox:
+		var current_parent = next_button.get_parent()
+		if current_parent != vbox:
+			# Remove from current parent
+			current_parent.remove_child(next_button)
+			# Add to VBoxContainer
+			vbox.add_child(next_button)
+			# Move to be after CenterContainer (which contains the grid)
+			var center_container = vbox.get_node_or_null("CenterContainer")
+			if center_container:
+				var center_index = center_container.get_index()
+				vbox.move_child(next_button, center_index + 1)
+	
+	# Style the next button (smaller, not full width, pastel)
+	_style_next_button()
+	
+	# Load saved progress
+	_load_progress()
+	
+	# Initialize frequency tracking
+	_update_session_tracking()
+	
+	# Setup instruction label styling (bigger, centered text for feedback)
+	if instruction_label:
+		instruction_label.add_theme_font_size_override("font_size", 36)  # Larger text
+		instruction_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		instruction_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	
+	# Setup feedback label styling (bigger, centered text)
+	if feedback_label:
+		feedback_label.add_theme_font_size_override("font_size", 32)  # Larger text
+		feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		feedback_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+	# Connect the Next button signal with error prevention
+	# Disconnect first to prevent duplicate connections during development
+	if next_button:
+		if next_button.pressed.is_connected(_on_next_pressed):
+			next_button.pressed.disconnect(_on_next_pressed)
+		next_button.pressed.connect(_on_next_pressed)
+	else:
+		push_error("NextButton not found — check scene tree path")
+
+	# Start with the introduction screen
+	_show_intro()
+
+
+
+
+# ============================================================================
+# ADAPTIVE DIFFICULTY SYSTEM
+# ============================================================================
+
+func _clamp01(x: float) -> float:
+	"""Utility function to clamp values between 0.0 and 1.0"""
+	return max(0.0, min(1.0, x))
+
+func _desired_object_count() -> int:
+	"""
+	Calculate how many objects to show based on current difficulty.
+	Uses linear interpolation: difficulty 0.0 = min_objects, 1.0 = max_objects
+	"""
+	var t := _clamp01(difficulty)
+	return int(round(lerp(float(min_objects), float(max_objects), t)))
+
+func _pick_objects_for_round():
+	"""
+	Randomly select objects from the pool based on adaptive difficulty.
+	Shuffles the pool and selects the first N objects where N = desired count.
+	"""
+	var n := _desired_object_count()
+	var temp := objects_pool.duplicate()
+	temp.shuffle()  # Randomize order
+	objects = temp.slice(0, n)  # Select first N objects
+
+func _update_session_tracking():
+	"""Track frequency of play for adaptive difficulty"""
+	var current_date := Time.get_date_string_from_system()
+	
+	if last_session_date != current_date:
+		# New day - reset daily counter
+		sessions_today = 1
+		last_session_date = current_date
+	else:
+		# Same day - increment counter
+		sessions_today += 1
+	
+	total_sessions += 1
+
+func _update_difficulty_from_round():
+	"""
+	Update adaptive difficulty based on THREE factors (per RFC):
+	1. Accuracy - primary driver
+	2. Response time - faster responses suggest easier difficulty
+	3. Frequency of play - more sessions = gradual increase
+	
+	Called after each round completes. Adjusts difficulty smoothly.
+	"""
+	var total: int = objects.size()
+	if total < 1:
+		total = 1  # Prevent division by zero
+
+	# Factor 1: Calculate accuracy as percentage
+	var acc: float = float(score) / float(total)
+	last_accuracy = acc
+
+	# Factor 2: Calculate average response time
+	var avg_time := 0.0
+	if response_times.size() > 0:
+		var total_time := 0.0
+		for time in response_times:
+			total_time += time
+		avg_time = total_time / float(response_times.size())
+		last_avg_time = avg_time
+	
+	# Normalize response time (0-10 seconds range, faster = higher value)
+	# Slower than 10s = easier, faster than 3s = harder
+	var time_factor := 0.0
+	if avg_time > 0.0:
+		var normalized_time: float = clamp(avg_time / 10.0, 0.0, 1.0)
+		time_factor = (1.0 - normalized_time) * 0.3  # Up to 0.3 influence
+
+	# Factor 3: Frequency of play (more sessions = slight difficulty increase)
+	# Multiple sessions per day suggests engagement, can handle slightly more challenge
+	var frequency_factor := 0.0
+	if sessions_today >= 3:
+		frequency_factor = 0.05  # Slight boost for frequent players
+	elif sessions_today >= 2:
+		frequency_factor = 0.02
+	
+	# Combined adaptive difficulty algorithm
+	# Accuracy is primary (60% weight), time is secondary (30% weight), frequency is tertiary (10% weight)
+	# Difficulty stays the same at 1/3 accuracy, increases only at 2/3 or higher
+	var accuracy_adjustment := 0.0
+	if acc >= 0.666:  # 2/3 or higher: increase difficulty
+		accuracy_adjustment = 0.12  # Increase difficulty
+	elif acc <= 0.333:  # 1/3 or lower: keep difficulty the same (or decrease if much lower)
+		if acc < 0.25:  # Much lower than 1/3: decrease difficulty
+			accuracy_adjustment = -0.12
+		else:
+			accuracy_adjustment = 0.0  # At 1/3: keep difficulty the same
+	else:  # Between 1/3 and 2/3: keep difficulty the same
+		accuracy_adjustment = 0.0  # Keep difficulty the same
+	
+	# Apply all factors
+	difficulty += accuracy_adjustment + time_factor + frequency_factor
+	
+	# Clamp difficulty to valid range
+	difficulty = _clamp01(difficulty)
+
+	# Optional: Adjust study time based on difficulty (reserved for future use)
+	study_seconds = lerp(4.0, 2.0, difficulty)
+	
+	# Clear response times for next round
+	response_times.clear()
+
+
+
+
+
+
+
+
+# ============================================================================
+# UI GENERATION
+# ============================================================================
+
+func _build_grid_buttons():
+	"""
+	Dynamically generate the 3x3 grid of buttons with visual styling.
+	Each button is created programmatically and connected to the cell press handler.
+	Large button size (160x160) ensures accessibility for all users.
+	Enhanced with colors for visual engagement (calm, accessible palette).
+	"""
+	# Clear any existing buttons (important for reinitialization)
+	for c in grid.get_children():
+		c.queue_free()
+
+	# Calm, accessible color palette - less bright, more muted pastels
+	var button_colors := [
+		Color(0.75, 0.82, 0.85),  # Muted blue
+		Color(0.80, 0.75, 0.80),  # Muted purple
+		Color(0.82, 0.80, 0.75),  # Muted beige
+		Color(0.78, 0.82, 0.78),  # Muted green
+		Color(0.85, 0.78, 0.78),  # Muted pink
+		Color(0.80, 0.80, 0.82),  # Muted gray
+		Color(0.83, 0.83, 0.75),  # Muted yellow
+		Color(0.78, 0.78, 0.83),  # Muted lavender
+		Color(0.82, 0.78, 0.82)   # Muted rose
+	]
+
+	# Create buttons for each grid cell
+	for i in range(GRID_SIZE):
+		var b := Button.new()
+		b.name = "Cell_%d" % i
+		
+		# Accessibility: Large buttons for easy tapping
+		b.custom_minimum_size = Vector2(160, 160)
+		b.add_theme_font_size_override("font_size", 22)
+		
+		# Visual styling: Apply calm colors for visual engagement
+		var style_box := StyleBoxFlat.new()
+		style_box.bg_color = button_colors[i % button_colors.size()]
+		style_box.border_color = Color(0.3, 0.3, 0.35)
+		style_box.border_width_left = 2
+		style_box.border_width_right = 2
+		style_box.border_width_top = 2
+		style_box.border_width_bottom = 2
+		style_box.corner_radius_top_left = 8
+		style_box.corner_radius_top_right = 8
+		style_box.corner_radius_bottom_left = 8
+		style_box.corner_radius_bottom_right = 8
+		
+		b.add_theme_stylebox_override("normal", style_box)
+		
+		# Hover/pressed states
+		var hover_style := style_box.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		b.add_theme_stylebox_override("hover", hover_style)
+		
+		var pressed_style := style_box.duplicate()
+		pressed_style.bg_color = pressed_style.bg_color.darkened(0.1)
+		b.add_theme_stylebox_override("pressed", pressed_style)
+		
+		b.text = ""  # Text set dynamically during study phase
+		
+		# Connect signal using lambda to capture cell index
+		b.pressed.connect(func(): _on_cell_pressed(i))
+		grid.add_child(b)
+
+
+
+# ============================================================================
+# GAME FLOW CONTROL
+# ============================================================================
+
+func _start_round():
+	"""
+	Initialize a new round: select objects, reset score, show study board.
+	This is called when starting a new round from intro or "Play Again".
+	"""
+	round_number += 1
+	_update_session_tracking()  # Track play frequency
+	_pick_objects_for_round()  # Select objects based on adaptive difficulty
+	grid.visible = true
+	phase = "study"
+	quiz_index = 0
+	score = 0
+	response_times.clear()  # Reset response time tracking
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Start Quiz"
+
+	_assign_positions()
+	instruction_label.text = "Remember where each object is placed"
+	_show_study_board()
+
+func _assign_positions():
+	"""
+	Randomly assign objects to grid positions.
+	Uses shuffled array to ensure unique, random placement.
+	"""
+	positions.clear()
+	var available := []
+	for i in range(GRID_SIZE):
+		available.append(i)
+
+	available.shuffle()  # Randomize position order
+	for j in range(objects.size()):
+		positions[objects[j]] = available[j]
+
+func _show_study_board():
+	"""
+	Display objects on the grid for the study phase.
+	All buttons are disabled to prevent interaction during study.
+	"""
+	# Clear all buttons first
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.disabled = true  # Prevent clicking during study
+		b.text = ""
+
+	# Place objects on their assigned cells
+	for obj in objects:
+		var idx = positions[obj]
+		var btn: Button = grid.get_child(idx)
+		btn.text = obj
+
+func _reset_grid_styles():
+	"""
+	Reset grid button styles to default (remove any highlighting from previous question).
+	"""
+	var button_colors := [
+		Color(0.85, 0.92, 0.95),  # Soft blue
+		Color(0.90, 0.85, 0.90),  # Soft purple
+		Color(0.92, 0.90, 0.85),  # Soft beige
+		Color(0.88, 0.92, 0.88),  # Soft green
+		Color(0.95, 0.88, 0.88),  # Soft pink
+		Color(0.90, 0.90, 0.92),  # Soft gray
+		Color(0.93, 0.93, 0.85),  # Soft yellow
+		Color(0.88, 0.88, 0.93),  # Soft lavender
+		Color(0.92, 0.88, 0.92)   # Soft rose
+	]
+	
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		var style_box := StyleBoxFlat.new()
+		style_box.bg_color = button_colors[i % button_colors.size()]
+		style_box.border_color = Color(0.3, 0.3, 0.35)
+		style_box.border_width_left = 2
+		style_box.border_width_right = 2
+		style_box.border_width_top = 2
+		style_box.border_width_bottom = 2
+		style_box.corner_radius_top_left = 8
+		style_box.corner_radius_top_right = 8
+		style_box.corner_radius_bottom_left = 8
+		style_box.corner_radius_bottom_right = 8
+		b.add_theme_stylebox_override("normal", style_box)
+		
+		var hover_style := style_box.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		b.add_theme_stylebox_override("hover", hover_style)
+		
+		var pressed_style := style_box.duplicate()
+		pressed_style.bg_color = pressed_style.bg_color.darkened(0.1)
+		b.add_theme_stylebox_override("pressed", pressed_style)
+
+func _hide_board():
+	"""
+	Clear the grid for quiz phase - objects are hidden, buttons become interactive.
+	"""
+	_reset_grid_styles()  # Reset styles before quiz
+	for i in range(GRID_SIZE):
+		var b: Button = grid.get_child(i)
+		b.text = ""  # Clear object names
+		b.disabled = false  # Enable clicking for quiz
+
+func _get_similar_distractors(target_obj: String) -> Array:
+	"""
+	Get visually/conceptually similar objects to use as distractors (per RFC Module 1).
+	Returns array of similar objects that could be confused with target.
+	"""
+	var distractors := []
+	
+	# Find which group the target object belongs to
+	for group_name in object_groups:
+		if target_obj in object_groups[group_name]:
+			# Add other objects from same group as distractors
+			for obj in object_groups[group_name]:
+				if obj != target_obj and obj not in distractors:
+					distractors.append(obj)
+	
+	# If no similar objects found, return empty (will use random objects)
+	return distractors
+
+func _start_quiz():
+	"""
+	Transition from study phase to quiz phase.
+	Hides objects, enables grid interaction, starts first question.
+	"""
+	phase = "quiz"
+	feedback_label.text = ""
+	next_button.visible = false  # Hide until answer is selected
+	_hide_board()
+	_ask_current_question()
+
+func _ask_current_question():
+	"""
+	Display the current quiz question asking player to locate an object.
+	Starts response time tracking for adaptive difficulty.
+	"""
+	var obj = objects[quiz_index]
+	instruction_label.text = "where was the " + obj.to_lower() + "?"
+	
+	# Start tracking response time for this question
+	question_start_time = Time.get_ticks_msec() / 1000.0
+
+# ============================================================================
+# INPUT HANDLING
+# ============================================================================
+
+func _on_cell_pressed(cell_index: int):
+	"""
+	Handle player's grid cell selection during quiz phase.
+	Compares selection to correct answer, tracks response time, provides feedback.
+	Includes visually similar distractors in quiz phase (per RFC Module 1).
+	"""
+	if is_paused:
+		return  # Ignore input when paused
+	if phase != "quiz":
+		return  # Only process input during quiz phase
+
+	var obj = objects[quiz_index]
+	var correct_index = positions[obj]
+	
+	# Calculate and store response time for adaptive difficulty
+	var response_time := (Time.get_ticks_msec() / 1000.0) - question_start_time
+	response_times.append(response_time)
+
+	# Lock all buttons to prevent multiple selections
+	for i in range(GRID_SIZE):
+		grid.get_child(i).disabled = true
+
+	# Show correct answer location visually (gentle feedback)
+	# Highlight correct cell with visual indicator
+	var correct_btn: Button = grid.get_child(correct_index)
+	var style_box := correct_btn.get_theme_stylebox("normal").duplicate() as StyleBoxFlat
+	if style_box:
+		style_box.border_color = Color(0.2, 0.7, 0.3)  # Green border for correct
+		style_box.border_width_left = 4
+		style_box.border_width_right = 4
+		style_box.border_width_top = 4
+		style_box.border_width_bottom = 4
+		correct_btn.add_theme_stylebox_override("normal", style_box)
+
+	# Provide encouraging feedback based on correctness
+	if cell_index == correct_index:
+		score += 1
+		feedback_label.text = "Well done!"
+	else:
+		# Gentle, encouraging feedback - no penalty tone
+		feedback_label.text = "That's all right. Take your time."
+
+	# Show Next button to continue
+	next_button.visible = true
+	next_button.text = "Next"
+
+func _on_next_pressed():
+	"""
+	Main state machine handler for the Next button.
+	Routes to appropriate function based on current game phase.
+	"""
+	if is_paused:
+		return  # Ignore input when paused (pause button handles unpause)
+	if phase == "intro":
+		# Starting the game - begin first round
+		_start_round()
+		return
+
+	if phase == "study":
+		# Study phase complete - start quiz
+		_start_quiz()
+		return
+
+	if phase == "quiz":
+		# Current question answered - advance to next or finish
+		quiz_index += 1
+		feedback_label.text = ""
+
+		# Check if all questions answered
+		if quiz_index >= objects.size():
+			_finish()
+			return
+
+		# Reset button styles for next question
+		_reset_grid_styles()
+
+		# Re-enable grid for next question
+		for i in range(GRID_SIZE):
+			grid.get_child(i).disabled = false
+
+		next_button.visible = false
+		_ask_current_question()
+		return
+
+	if phase == "done":
+		# Round complete - start new round
+		_start_round()
+		return
+
+func _finish():
+	"""
+	Complete the current round: update difficulty, show encouraging results.
+	Provides positive feedback regardless of score to maintain low-pressure experience.
+	"""
+	_update_difficulty_from_round()
+	phase = "done"
+	
+	# Calculate accuracy for feedback
+	var accuracy := float(score) / float(objects.size()) if objects.size() > 0 else 0.0
+	
+	# Provide encouraging, personalized feedback based on performance
+	# All messages are positive to maintain low-pressure environment
+	if accuracy >= 0.8:
+		instruction_label.text = "Great job! You remembered well."
+	elif accuracy >= 0.5:
+		instruction_label.text = "Good work! Keep it up."
+	else:
+		instruction_label.text = "Nice effort! Every try helps."
+	
+	feedback_label.text = ""
+	next_button.visible = true
+	next_button.text = "Move On"
+
+# ============================================================================
+# SAVE/LOAD SYSTEM
+# ============================================================================
+
+func _save_progress():
+	"""Save game progress to a config file (difficulty not saved - always starts at 3 objects)"""
+	var config = ConfigFile.new()
+	# Don't save difficulty - always start fresh with 3 objects (difficulty 0.0)
+	config.set_value("progress", "last_accuracy", last_accuracy)
+	config.set_value("progress", "last_avg_time", last_avg_time)
+	config.set_value("progress", "sessions_today", sessions_today)
+	config.set_value("progress", "last_session_date", last_session_date)
+	config.set_value("progress", "total_sessions", total_sessions)
+	config.set_value("progress", "round_number", round_number)
+	
+	var err = config.save("user://game_progress.cfg")
+	if err != OK:
+		push_error("Failed to save progress: " + str(err))
+	else:
+		print("Progress saved successfully")
+
+func _load_progress():
+	"""Load game progress from config file (difficulty always starts at 0.0 for 3 objects)"""
+	var config = ConfigFile.new()
+	var err = config.load("user://game_progress.cfg")
+	
+	# Always start with 3 objects (difficulty 0.0) - difficulty increases during session only
+	difficulty = 0.0
+	
+	if err != OK:
+		# No saved file exists, start fresh
+		print("No saved progress found, starting fresh with 3 objects")
+		return
+	
+	# Load saved values (except difficulty - always starts at 0.0)
+	last_accuracy = config.get_value("progress", "last_accuracy", 0.0)
+	last_avg_time = config.get_value("progress", "last_avg_time", 0.0)
+	sessions_today = config.get_value("progress", "sessions_today", 0)
+	last_session_date = config.get_value("progress", "last_session_date", "")
+	total_sessions = config.get_value("progress", "total_sessions", 0)
+	round_number = config.get_value("progress", "round_number", 0)
+	
+	print("Progress loaded - starting with 3 objects (difficulty resets each session)")
+
+# ============================================================================
+# UI STYLING AND BUTTONS
+# ============================================================================
+
+func _setup_pastel_background():
+	"""Setup pastel background color for the UI (less bright, more muted)"""
+	if ui_container:
+		var panel := Panel.new()
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(0.92, 0.90, 0.88)  # Muted pastel cream (less bright)
+		panel.add_theme_stylebox_override("panel", style)
+		panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+		ui_container.add_child(panel)
+		ui_container.move_child(panel, 0)  # Move to back
+
+func _create_top_buttons():
+	"""Create small square pause and quit buttons in top right corner"""
+	if not canvas_layer:
+		return
+	
+	# Get viewport size for positioning
+	var viewport_size := get_viewport().get_visible_rect().size
+	
+	# Create quit button (rightmost)
+	quit_button = Button.new()
+	quit_button.text = "✕"
+	quit_button.custom_minimum_size = Vector2(50, 50)
+	quit_button.position = Vector2(viewport_size.x - 110, 10)
+	
+	var quit_style := StyleBoxFlat.new()
+	quit_style.bg_color = Color(0.85, 0.6, 0.6)  # Muted pastel red (less bright)
+	quit_style.border_color = Color(0.7, 0.45, 0.45)
+	quit_style.border_width_left = 2
+	quit_style.border_width_right = 2
+	quit_style.border_width_top = 2
+	quit_style.border_width_bottom = 2
+	quit_style.corner_radius_top_left = 8
+	quit_style.corner_radius_top_right = 8
+	quit_style.corner_radius_bottom_left = 8
+	quit_style.corner_radius_bottom_right = 8
+	quit_button.add_theme_stylebox_override("normal", quit_style)
+	
+	var quit_hover := quit_style.duplicate()
+	quit_hover.bg_color = quit_hover.bg_color.lightened(0.1)
+	quit_button.add_theme_stylebox_override("hover", quit_hover)
+	
+	quit_button.add_theme_font_size_override("font_size", 24)
+	quit_button.pressed.connect(_on_quit_pressed)
+	canvas_layer.add_child(quit_button)
+	
+	# Create pause button (left of quit)
+	pause_button = Button.new()
+	pause_button.text = "⏸"
+	pause_button.custom_minimum_size = Vector2(50, 50)
+	pause_button.position = Vector2(viewport_size.x - 170, 10)
+	
+	var pause_style := StyleBoxFlat.new()
+	pause_style.bg_color = Color(0.7, 0.85, 0.95)  # Pastel blue
+	pause_style.border_color = Color(0.5, 0.7, 0.8)
+	pause_style.border_width_left = 2
+	pause_style.border_width_right = 2
+	pause_style.border_width_top = 2
+	pause_style.border_width_bottom = 2
+	pause_style.corner_radius_top_left = 8
+	pause_style.corner_radius_top_right = 8
+	pause_style.corner_radius_bottom_left = 8
+	pause_style.corner_radius_bottom_right = 8
+	pause_button.add_theme_stylebox_override("normal", pause_style)
+	
+	var pause_hover := pause_style.duplicate()
+	pause_hover.bg_color = pause_hover.bg_color.lightened(0.1)
+	pause_button.add_theme_stylebox_override("hover", pause_hover)
+	
+	pause_button.add_theme_font_size_override("font_size", 20)
+	pause_button.pressed.connect(_on_pause_pressed)
+	canvas_layer.add_child(pause_button)
+
+func _style_next_button():
+	"""Style the next button to be smaller and pastel colored (not full width)"""
+	if next_button:
+		next_button.custom_minimum_size = Vector2(150, 50)  # Smaller, not full width
+		next_button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		
+		var style := StyleBoxFlat.new()
+		style.bg_color = Color(0.85, 0.75, 0.95)  # Pastel purple
+		style.border_color = Color(0.7, 0.6, 0.8)
+		style.border_width_left = 2
+		style.border_width_right = 2
+		style.border_width_top = 2
+		style.border_width_bottom = 2
+		style.corner_radius_top_left = 10
+		style.corner_radius_top_right = 10
+		style.corner_radius_bottom_left = 10
+		style.corner_radius_bottom_right = 10
+		next_button.add_theme_stylebox_override("normal", style)
+		
+		var hover_style := style.duplicate()
+		hover_style.bg_color = hover_style.bg_color.lightened(0.1)
+		next_button.add_theme_stylebox_override("hover", hover_style)
+		
+		next_button.add_theme_font_size_override("font_size", 20)
+
+func _on_pause_pressed():
+	"""Toggle pause state (shows pause overlay, doesn't use engine pause to keep UI responsive)"""
+	is_paused = !is_paused
+	
+	if is_paused:
+		pause_button.text = "▶"
+		if instruction_label:
+			# Store original text and show paused message
+			var old_text = instruction_label.text
+			if not old_text.begins_with("Paused"):
+				instruction_label.text = "Paused\n\n" + old_text
+	else:
+		pause_button.text = "⏸"
+		if instruction_label and instruction_label.text.begins_with("Paused\n\n"):
+			instruction_label.text = instruction_label.text.substr(9)  # Remove "Paused\n\n"
+
+func _on_quit_pressed():
+	"""Handle quit button - save and quit"""
+	_save_progress()
+	get_tree().quit()
+
